@@ -1,0 +1,56 @@
+name: CI — @syzygy-pqc/auto-hybrid-verify (30-Rule Automotive Hybrid & PQC Verifier)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    strategy:
+      matrix:
+        node-version: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Install vetted runtime dependency (@noble/post-quantum)
+        run: npm install --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Run deterministic unit & adversarial tests
+        run: node --test test/autoHybridVerify.test.mjs
+      - name: Run CLI offline selftest
+        run: node bin/auto-hybrid-verify.mjs selftest
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
+
+  publish-provenance:
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish signed npm provenance package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN not configured; skipping release publish."
+            exit 0
+          fi
+          npm publish --provenance --access public
