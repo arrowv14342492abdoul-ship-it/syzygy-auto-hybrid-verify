@@ -1,7 +1,7 @@
 {
   "name": "@syzygy-pqc/auto-hybrid-verify",
-  "version": "1.0.0",
-  "description": "Apache-2.0 €0 Forever zero-dependency offline CLI and ESM verifier (30 rules: AUTO-001..AUTO-030) for Two-Tier PQC CAN-FD/1000BASE-T1 SecOC, UN R156 3-Hash RXSWIN, EU CRA, Euro 7 PM10/Durability, Feb 18, 2027 EU Battery Passport Annex XIII, ISO 26262 ASIL-D, RDW Art. 6.2 & Zero-REE physics bounds.",
+  "version": "1.1.0",
+  "description": "Apache-2.0 €0 Forever offline CLI and ESM verifier (30 rules: AUTO-001..AUTO-030 · 1 dep: @noble/post-quantum for real FIPS 204 ML-DSA-87 verification) for Two-Tier PQC CAN-FD/1000BASE-T1 SecOC, UN R156 3-Hash RXSWIN, EU CRA, Euro 7 PM10/Durability, Feb 18, 2027 EU Battery Passport Annex XIII, ISO 26262 ASIL-D, UN R100 RC/AC safety, RDW Art. 6.2 & Zero-REE physics bounds.",
   "type": "module",
   "license": "Apache-2.0",
   "author": "Syzygy Holdings B.V.",
@@ -52,7 +52,9 @@
     "test": "node --test test/autoHybridVerify.test.mjs",
     "selftest": "node bin/auto-hybrid-verify.mjs selftest"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.0"
+  },
   "publishConfig": {
     "access": "public"
   }

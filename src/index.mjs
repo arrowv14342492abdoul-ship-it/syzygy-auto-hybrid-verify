@@ -2,8 +2,8 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * @syzygy-pqc/auto-hybrid-verify@1.0.0
- * Apache-2.0 €0 Forever zero-dependency offline verifier (30 rules: AUTO-001..AUTO-030)
+ * @syzygy-pqc/auto-hybrid-verify@1.1.0
+ * Apache-2.0 €0 Forever offline verifier (30 rules: AUTO-001..AUTO-030 · 1 dep: @noble/post-quantum)
  * Maintained by standalone Syzygy Holdings B.V. (Netherlands · EU ITAR-Free).
  */
 
@@ -17,12 +17,24 @@ import {
   evaluateEuro7WltpRules,
 } from './rules/euro7WltpRules.mjs';
 import { BATTERY_PASSPORT_RULE_META, evaluateBatteryPassportRules } from './rules/batteryPassportRules.mjs';
-import { SAFETY_HOMOLOGATION_RULE_META, evaluateSafetyHomologationRules } from './rules/safetyHomologationRules.mjs';
+import {
+  SAFETY_HOMOLOGATION_RULE_META,
+  computeRcDischargeTo60VSec,
+  evaluateSafetyHomologationRules,
+} from './rules/safetyHomologationRules.mjs';
 import { PHYSICS_ANTI_HYPE_RULE_META, evaluatePhysicsAntiHypeRules } from './rules/physicsAntiHypeRules.mjs';
+import {
+  ML_DSA_87_PK_BYTES,
+  ML_DSA_87_SIG_BYTES,
+  buildCanonicalDynamicBmsPayload,
+  buildCanonicalOtaSigningPayload,
+  signMlDsa87Deterministic,
+  verifyMlDsa87Portable,
+} from './pqcCrypto.mjs';
 import { toSarif210 } from './sarif.mjs';
 import { toCycloneDx16Cbom } from './cbom.mjs';
 
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.1.0';
 export const VALID_PROFILES = ['eu-rdw-2026', 'eu-oem-euro7', 'us-sema-sce', 'fia-track', 'hd-titan'];
 
 export const RULES_CATALOG = Object.freeze([
@@ -54,8 +66,9 @@ export function computeDualTranscriptDigests(payload) {
 }
 
 /**
- * Evaluates all 30 deterministic automotive hybrid, safety, PQC, Euro 7, Battery Passport,
- * and anti-hype physics rules (AUTO-001..AUTO-030).
+ * Evaluates all 30 deterministic automotive hybrid, safety, real FIPS 204 ML-DSA-87 PQC,
+ * Euro 7, Battery Passport, and anti-hype physics rules (AUTO-001..AUTO-030).
+ * Strictly fail-closed on empty `{}` manifests (0/30 silent passes).
  */
 export function verifyAutoHybridManifest(manifest, options = {}) {
   const profile = options.profile ?? manifest?.profile ?? 'eu-oem-euro7';
@@ -63,15 +76,18 @@ export function verifyAutoHybridManifest(manifest, options = {}) {
   if (!VALID_PROFILES.includes(profile)) {
     throw new Error(`Invalid profile '${profile}'. Supported: ${VALID_PROFILES.join(', ')}`);
   }
-  if (!manifest || typeof manifest !== 'object') {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     throw new Error('Manifest must be a valid JSON object.');
   }
+
+  const auditedAtIso = options.auditedAtIso ?? new Date().toISOString();
+  const referenceNowMs = options.referenceNowMs ?? Date.parse(auditedAtIso);
 
   const findings = [
     ...evaluatePqcBusRules(manifest, profile),
     ...evaluateR156CraRules(manifest, profile),
     ...evaluateEuro7WltpRules(manifest, profile),
-    ...evaluateBatteryPassportRules(manifest, profile),
+    ...evaluateBatteryPassportRules(manifest, profile, { referenceNowMs }),
     ...evaluateSafetyHomologationRules(manifest, profile),
     ...evaluatePhysicsAntiHypeRules(manifest, profile),
   ];
@@ -95,13 +111,13 @@ export function verifyAutoHybridManifest(manifest, options = {}) {
   });
 
   return {
-    schemaVersion: 'syzygy-auto-verify-v1',
+    schemaVersion: 'syzygy-auto-verify-v1.1',
     version: PACKAGE_VERSION,
     profile,
     strict,
     passed: exitCode === 0,
     exitCode,
-    auditedAtIso: options.auditedAtIso ?? '2026-12-25T22:00:00Z',
+    auditedAtIso,
     summary: { total: findings.length, pass, fail, warn },
     digestSha512Hex,
     digestSha3_512Hex,
@@ -109,14 +125,26 @@ export function verifyAutoHybridManifest(manifest, options = {}) {
   };
 }
 
-const SAMPLE_HASH_1 = 'a'.repeat(128);
-const SAMPLE_HASH_2 = 'b'.repeat(128);
-const SAMPLE_HASH_3 = 'c'.repeat(128);
+const SAMPLE_HASH_1 = crypto.createHash('sha512').update('SYZYGY_OTA_MANIFEST_V1.1').digest('hex');
+const SAMPLE_HASH_2 = crypto.createHash('sha512').update('SYZYGY_OTA_BINARY_V1.1').digest('hex');
+const SAMPLE_HASH_3 = crypto.createHash('sha512').update('SYZYGY_OTA_ATTESTATION_V1.1').digest('hex');
+
+const goldenSigCache = new Map();
+
+function getCachedMlDsa(cacheKey, message, seedByte) {
+  const fullKey = `${cacheKey}:${message}`;
+  if (!goldenSigCache.has(fullKey)) {
+    goldenSigCache.set(fullKey, signMlDsa87Deterministic(message, seedByte));
+  }
+  return goldenSigCache.get(fullKey);
+}
 
 /**
- * Generates golden compliant manifests for each of the 5 supported verification profiles.
+ * Generates golden compliant manifests signed with REAL @noble/post-quantum ML-DSA-87
+ * keys for each of the 5 supported verification profiles.
  */
 export function createGoldenFixture(profile = 'eu-oem-euro7') {
+  const freshIso = new Date().toISOString();
   const base = {
     vehicleId: `SYZ-APEX-${profile.toUpperCase()}`,
     profile,
@@ -148,7 +176,9 @@ export function createGoldenFixture(profile = 'eu-oem-euro7') {
         h3AttestationSha512: SAMPLE_HASH_3,
       },
       pqcSignatureAlgorithm: 'FIPS-204-ML-DSA-87',
-      signatureBytes: 4627,
+      signatureBytes: ML_DSA_87_SIG_BYTES,
+      pqcPublicKeyB64: '',
+      pqcSignatureB64: '',
       rxswinId: 'SYZ-RXSWIN-2026-001',
       obdReadable: true,
       abAtomicRollback: true,
@@ -211,13 +241,14 @@ export function createGoldenFixture(profile = 'eu-oem-euro7') {
         carbonFootprintKgCo2ePerKwh: 58.4,
         performanceClass: 'A',
       },
-      recycledContentPct: { cobalt: 0, lead: 88, lithium: 8, nickel: 0 },
+      recycledContentPct: { cobalt: 0, lead: 0, lithium: 8, nickel: 0 },
       dynamicBms: {
         sohPct: 98.4,
         cycleCount: 42,
-        attestationTimestampIso: '2026-12-25T20:00:00Z',
+        attestationTimestampIso: freshIso,
         signatureAlgorithm: 'FIPS-204-ML-DSA-87',
-        aegisSignatureHex: 'd'.repeat(128),
+        aegisPublicKeyB64: '',
+        aegisSignatureB64: '',
       },
       disassembly: {
         dismantlingManualUri: 'https://docs.syzygy-holdings.eu/dpp/disassembly-v1',
@@ -238,6 +269,8 @@ export function createGoldenFixture(profile = 'eu-oem-euro7') {
       acIsolationOhmPerV: 1000,
       connectorDischargeSec: 0.45,
       crashDischargeSec: 1.8,
+      busCapacitanceUf: 1000,
+      bleedResistanceOhm: 450,
       pyroDisconnectMs: 1.2,
       thermalPropagationWarningMin: 12.0,
     },
@@ -256,6 +289,7 @@ export function createGoldenFixture(profile = 'eu-oem-euro7') {
       hasIce: true,
       hasElectricTraction: true,
       busVoltageV: 800,
+      busAcRmsV: 0,
       tractionPowerKw: 220,
       isMildOrBoltOnHybrid: false,
       claimedCsHighwayFuelCutPct: 4.5,
@@ -299,168 +333,181 @@ export function createGoldenFixture(profile = 'eu-oem-euro7') {
     base.homologation.pathway = 'RDW_ART6_2_UN_R100_02_ALT';
     base.homologation.vinFirstRegDate = '2023-05-14';
     base.powertrain.busVoltageV = 400;
-    base.powertrain.tractionPowerKw = 60;
+    base.powertrain.tractionPowerKw = 110;
     base.powertrain.isMildOrBoltOnHybrid = true;
-    base.powertrain.claimedCsHighwayFuelCutPct = 4.2;
-    base.suspension.vehicleCurbMassKg = 2250;
-    base.suspension.hubMotorAddedKgPerCorner = 24;
+    base.powertrain.claimedCsHighwayFuelCutPct = 5.5;
   } else if (profile === 'us-sema-sce') {
-    base.segment = 'US_FLEET_RETROFIT';
+    base.segment = 'US_RETROFIT';
     base.cra.productClass = 'AFTERMARKET_RETROFIT_ECU';
     base.cra.inScope = true;
-    base.euro7.powertrainClass = 'PHEV_P4';
-    base.euro7.claimedBrakeDustReductionPct = 70;
-    base.wltp.electricRangeKm = 85;
+    base.battery.energyKwh = 12.0;
+    base.homologation.pathway = 'US_SEMA_SC_E_49_STATE';
     base.powertrain.busVoltageV = 400;
-    base.powertrain.tractionPowerKw = 55;
+    base.powertrain.tractionPowerKw = 120;
     base.powertrain.isMildOrBoltOnHybrid = true;
-    base.powertrain.claimedCsHighwayFuelCutPct = 3.8;
-    base.homologation.pathway = 'US_SEMA_SC_E';
+    base.powertrain.claimedCsHighwayFuelCutPct = 4.0;
   } else if (profile === 'fia-track') {
-    base.segment = 'MOTORSPORT_HYPERCAR';
-    base.motorsportSeries = 'FIA_WEC_LMH';
+    base.segment = 'MOTORSPORT_PROTOTYPE';
+    base.motorsportSeries = 'FIA_WEC_HYPERCAR';
     base.cra.productClass = 'COMPETITION_MOTORSPORT_ECU';
     base.cra.inScope = true;
     base.powertrain.busVoltageV = 800;
-    base.powertrain.tractionPowerKw = 350;
-    base.battery.energyKwh = 2.28;
-    base.wltp.electricRangeKm = 0;
-    base.wltp.claimsNov2026UfFreeze = false;
-    base.materials.magnetType = 'HALBACH_AXIAL_FLUX';
-    base.materials.dielectricCoolant = 'POST_PFAS_SINGLE_PHASE_OIL';
+    base.powertrain.tractionPowerKw = 200;
   } else if (profile === 'hd-titan') {
-    base.segment = 'HD_TRUCK_BUS';
+    base.segment = 'HEAVY_DUTY_TRANSIT_TRUCK';
     base.cra.productClass = 'AFTERMARKET_RETROFIT_ECU';
     base.cra.inScope = true;
-    base.euro7.vehicleClass = 'N1_CLASS_III';
-    base.euro7.powertrainClass = 'EREV_BEV';
-    base.battery.energyKwh = 45.0;
+    base.battery.energyKwh = 95.0;
     base.battery.chemistry = 'LTO';
+    base.batteryPassport.staticAas.chemistry = 'LTO';
     base.powertrain.busVoltageV = 1200;
-    base.powertrain.tractionPowerKw = 295;
+    base.powertrain.tractionPowerKw = 350;
     base.powertrain.wasteHeatArchitecture = 'HD_CLASS8_ORC';
-    base.homologation.pathway = 'UN_R100_R3A5E_O3O4';
-    base.homologation.isElectrifiedTrailer = true;
-    base.homologation.unR100O3O4Compliant = true;
+    base.suspension.vehicleCurbMassKg = 14500;
+    base.suspension.hubMotorAddedKgPerCorner = 32;
+    base.suspension.activeDampers = true;
     base.heavyDuty.gvwTonnes = 40;
     base.heavyDuty.targetLifetimeStops = 730000;
-    base.materials.magnetType = 'FE16N2';
-    base.materials.peakMagnetTempC = 142;
-    base.materials.claimedBhMaxMgoe = 30;
   }
+
+  // Sign UN R156 OTA chain & Dynamic BMS attestation with real @noble/post-quantum ML-DSA-87!
+  const otaPayload = buildCanonicalOtaSigningPayload(base.ota);
+  const otaSig = getCachedMlDsa('ota', otaPayload, 0x51);
+  base.ota.pqcPublicKeyB64 = otaSig.publicKeyB64;
+  base.ota.pqcSignatureB64 = otaSig.signatureB64;
+
+  const bmsPayload = buildCanonicalDynamicBmsPayload(base.batteryPassport.dynamicBms, base.batteryPassport.euRegistryId);
+  const bmsSig = getCachedMlDsa('bms', bmsPayload, 0x73);
+  base.batteryPassport.dynamicBms.aegisPublicKeyB64 = bmsSig.publicKeyB64;
+  base.batteryPassport.dynamicBms.aegisSignatureB64 = bmsSig.signatureB64;
 
   return base;
 }
 
 /**
- * Offline self-test verifying 5 golden compliant profiles (exitCode=0) and
- * 8 hostile anti-hype / illegal attack fixtures (exitCode=2).
+ * Runs complete offline self-test:
+ *  - 5/5 compliant golden profiles (30/30 PASS each, real ML-DSA-87 verification)
+ *  - Empty `{}` manifest returns 0/30 passes (strict fail-closed)
+ *  - 10/10 hostile anti-hype / forged-signature manifests caught
  */
 export function runSelftest() {
   const compliantResults = VALID_PROFILES.map((profile) => {
     const res = verifyAutoHybridManifest(createGoldenFixture(profile), { profile, strict: true });
-    return { name: `compliant:${profile}`, expectedExit: 0, actualExit: res.exitCode, passed: res.exitCode === 0 };
+    return { profile, passed: res.passed, pass: res.summary.pass, fail: res.summary.fail };
   });
+
+  const emptyAudit = verifyAutoHybridManifest({}, { profile: 'eu-oem-euro7', strict: true });
 
   const hostileCases = [
     {
-      name: 'hostile:can-fd-per-frame-mldsa87',
-      profile: 'eu-oem-euro7',
+      name: 'can-fd-per-frame-ml-dsa-87',
       expectedRule: 'AUTO-001',
+      mutate: (m) => { m.bus.canFdPerFramePqc = true; },
+    },
+    {
+      name: 'forged-ota-ml-dsa-87-signature',
+      expectedRule: 'AUTO-006',
       mutate: (m) => {
-        m.bus.canFdPerFramePqc = true;
-        m.bus.canFdAuthAlgorithm = 'ML-DSA-87';
+        const buf = Buffer.from(m.ota.pqcSignatureB64, 'base64');
+        buf[0] ^= 0xff;
+        m.ota.pqcSignatureB64 = buf.toString('base64');
       },
     },
     {
-      name: 'hostile:48v-40kw-cliff',
-      profile: 'eu-rdw-2026',
-      expectedRule: 'AUTO-026',
-      mutate: (m) => {
-        m.powertrain.busVoltageV = 48;
-        m.powertrain.tractionPowerKw = 40;
-      },
-    },
-    {
-      name: 'hostile:c-seg-30kg-hub-motor',
-      profile: 'eu-rdw-2026',
-      expectedRule: 'AUTO-027',
-      mutate: (m) => {
-        m.suspension.vehicleCurbMassKg = 1380;
-        m.suspension.hubMotorAddedKgPerCorner = 30;
-        m.suspension.activeDampers = false;
-      },
-    },
-    {
-      name: 'hostile:48v-mhev-80pct-pm10',
-      profile: 'eu-oem-euro7',
+      name: 'mhev-48v-90pct-pm10-hype',
       expectedRule: 'AUTO-011',
       mutate: (m) => {
         m.euro7.powertrainClass = 'MHEV_48V';
-        m.euro7.claimedBrakeDustReductionPct = 80;
+        m.euro7.claimedBrakeDustReductionPct = 90;
       },
     },
     {
-      name: 'hostile:fe16n2-190c-decomposition',
-      profile: 'eu-oem-euro7',
+      name: 'stale-bms-timestamp-1970',
+      expectedRule: 'AUTO-019',
+      mutate: (m) => {
+        m.batteryPassport.dynamicBms.attestationTimestampIso = '1970-01-01T00:00:00Z';
+      },
+    },
+    {
+      name: 'un-r115-hybrid-myth',
+      expectedRule: 'AUTO-024',
+      mutate: (m) => { m.homologation.pathway = 'UN_R115'; },
+    },
+    {
+      name: 'fia-gt3-hybrid-ban',
+      expectedRule: 'AUTO-025',
+      mutate: (m) => { m.motorsportSeries = 'FIA_GT3'; },
+    },
+    {
+      name: '48v-60kw-bus-cliff',
+      expectedRule: 'AUTO-026',
+      mutate: (m) => {
+        m.powertrain.busVoltageV = 48;
+        m.powertrain.tractionPowerKw = 60;
+      },
+    },
+    {
+      name: '55v-500kw-ampacity-bypass',
+      expectedRule: 'AUTO-026',
+      mutate: (m) => {
+        m.powertrain.busVoltageV = 55;
+        m.powertrain.tractionPowerKw = 500;
+      },
+    },
+    {
+      name: 'fe16n2-200c-decomposition',
       expectedRule: 'AUTO-028',
       mutate: (m) => {
         m.materials.magnetType = 'FE16N2';
-        m.materials.peakMagnetTempC = 190;
+        m.materials.peakMagnetTempC = 200;
       },
     },
     {
-      name: 'hostile:fia-gt3-hybrid-ban',
-      profile: 'fia-track',
-      expectedRule: 'AUTO-025',
-      mutate: (m) => {
-        m.motorsportSeries = 'FIA_GT3';
-      },
-    },
-    {
-      name: 'hostile:un-r115-hybrid-myth',
-      profile: 'eu-rdw-2026',
-      expectedRule: 'AUTO-024',
-      mutate: (m) => {
-        m.homologation.pathway = 'UN_R115';
-      },
-    },
-    {
-      name: 'hostile:hd-bus-730k-standard-nmc',
-      profile: 'hd-titan',
-      expectedRule: 'AUTO-030',
-      mutate: (m) => {
-        m.battery.chemistry = 'STANDARD_NMC';
-        m.heavyDuty.targetLifetimeStops = 730000;
-      },
+      name: '3m-novec-pfas-coolant',
+      expectedRule: 'AUTO-029',
+      mutate: (m) => { m.materials.dielectricCoolant = '3M_NOVEC_7100'; },
     },
   ];
 
-  const hostileResults = hostileCases.map((hc) => {
-    const manifest = createGoldenFixture(hc.profile);
-    hc.mutate(manifest);
-    const res = verifyAutoHybridManifest(manifest, { profile: hc.profile, strict: true });
-    const ruleHit = res.findings.some((f) => f.ruleId === hc.expectedRule && f.status === 'FAIL');
+  const hostileResults = hostileCases.map((tc) => {
+    const m = createGoldenFixture('eu-oem-euro7');
+    tc.mutate(m);
+    const res = verifyAutoHybridManifest(m, { profile: 'eu-oem-euro7', strict: true });
+    const rule = res.findings.find((f) => f.ruleId === tc.expectedRule);
     return {
-      name: hc.name,
-      expectedExit: 2,
-      actualExit: res.exitCode,
-      expectedRule: hc.expectedRule,
-      ruleHit,
-      passed: res.exitCode === 2 && ruleHit,
+      name: tc.name,
+      expectedRule: tc.expectedRule,
+      caught: res.exitCode === 2 && rule?.status === 'FAIL',
     };
   });
 
-  const all = [...compliantResults, ...hostileResults];
-  const allPassed = all.every((r) => r.passed);
+  const allPassed =
+    compliantResults.every((r) => r.passed && r.pass === 30) &&
+    emptyAudit.summary.pass === 0 &&
+    emptyAudit.summary.fail === 30 &&
+    hostileResults.every((h) => h.caught);
+
   return {
     version: PACKAGE_VERSION,
-    rulesCount: RULES_CATALOG.length,
-    compliantTested: compliantResults.length,
-    hostileTested: hostileResults.length,
     allPassed,
-    results: all,
+    compliantCount: compliantResults.length,
+    emptyManifestPassed: emptyAudit.summary.pass,
+    hostileCaughtCount: hostileResults.filter((h) => h.caught).length,
+    compliantResults,
+    hostileResults,
   };
 }
 
-export { toSarif210, toCycloneDx16Cbom, computeWltpUtilityFactor, UN_GTR_24_FRICTION_SHARE };
+export {
+  ML_DSA_87_PK_BYTES,
+  ML_DSA_87_SIG_BYTES,
+  UN_GTR_24_FRICTION_SHARE,
+  buildCanonicalDynamicBmsPayload,
+  buildCanonicalOtaSigningPayload,
+  computeRcDischargeTo60VSec,
+  computeWltpUtilityFactor,
+  signMlDsa87Deterministic,
+  toCycloneDx16Cbom,
+  toSarif210,
+  verifyMlDsa87Portable,
+};

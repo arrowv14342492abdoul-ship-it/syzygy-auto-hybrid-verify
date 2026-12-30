@@ -1,11 +1,30 @@
-name: 'SYZYGY Automotive Euro 7, Battery Passport & UN R156 Verifier'
-description: 'Zero-dependency 30-rule (AUTO-001..030) Euro 7 PM10, Feb 2027 EU Battery Passport, UN R155/R156 & Two-Tier PQC verifier.'
+name: 'SYZYGY Automotive Euro 7, Battery Passport & UN R156 Verifier (30 Rules)'
+description: 'Apache-2.0 30-rule (AUTO-001..030) Euro 7 PM10, Feb 2027 EU Battery Passport, UN R155/R156 & real FIPS 204 ML-DSA-87 verifier (1 dep: @noble/post-quantum).'
 author: 'Syzygy Holdings B.V.'
 branding:
   icon: 'cpu'
   color: 'orange'
 
 inputs:
+  manifest:
+    description: 'Path to the automotive hybrid/powertrain JSON manifest to audit'
+    required: true
+  profile:
+    description: 'Verification profile: eu-rdw-2026 | eu-oem-euro7 | us-sema-sce | fia-track | hd-titan'
+    required: false
+    default: 'eu-oem-euro7'
+  strict:
+    description: 'Fail on WARN as well as FAIL findings ("true" or "false")'
+    required: false
+    default: 'true'
+  sarif-output:
+    description: 'Output path for OASIS SARIF 2.1.0 report'
+    required: false
+    default: 'syzygy-auto-hybrid.sarif'
+  cbom-output:
+    description: 'Output path for OWASP CycloneDX 1.6 CBOM report'
+    required: false
+    default: 'syzygy-auto-hybrid-cbom.cdx.json'
   license:
     description: 'Optional base64 or path to offline ML-DSA-87 .syzygy-lic.json Pro/Trial license'
     required: false
@@ -15,26 +34,104 @@ inputs:
     required: false
     default: 'false'
 
+outputs:
+  passed:
+    description: 'Whether the vehicle manifest passed all applicable rules ("true" or "false")'
+    value: ${{ steps.auto_verify.outputs.passed }}
+  pass-count:
+    description: 'Number of passed rules'
+    value: ${{ steps.auto_verify.outputs.pass_count }}
+  fail-count:
+    description: 'Number of failed rules'
+    value: ${{ steps.auto_verify.outputs.fail_count }}
+  warn-count:
+    description: 'Number of warning rules'
+    value: ${{ steps.auto_verify.outputs.warn_count }}
+  sarif-path:
+    description: 'Path to generated SARIF 2.1.0 report'
+    value: ${{ steps.auto_verify.outputs.sarif_path }}
+  cbom-path:
+    description: 'Path to generated CycloneDX 1.6 CBOM report'
+    value: ${{ steps.auto_verify.outputs.cbom_path }}
+
 runs:
   using: 'composite'
   steps:
-    - name: Run @syzygy-pqc/auto-hybrid-verify Verification
+    - name: Install @noble/post-quantum runtime dependency
       shell: bash
-      env:
-        SYZYGY_LICENSE: ${{ inputs.license }}
-        SYZYGY_QUIET: ${{ inputs.quiet == 'true' && '1' || '0' }}
       run: |
         set -euo pipefail
-        node "${{ github.action_path }}/bin/auto-hybrid-verify.mjs" selftest
+        if [ ! -d "${{ github.action_path }}/node_modules/@noble/post-quantum" ]; then
+          npm --prefix "${{ github.action_path }}" install --omit=dev --ignore-scripts --no-audit --no-fund
+        fi
+
+    - name: Run @syzygy-pqc/auto-hybrid-verify Audit
+      id: auto_verify
+      shell: bash
+      env:
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF: ${{ inputs.sarif-output }}
+        INPUT_CBOM: ${{ inputs.cbom-output }}
+        SYZYGY_LICENSE: ${{ inputs.license }}
+        SYZYGY_QUIET: ${{ inputs.quiet == 'true' && '1' || '0' }}
+        CLI_BIN: ${{ github.action_path }}/bin/auto-hybrid-verify.mjs
+      run: |
+        set -euo pipefail
+        REPORT_JSON="syzygy-auto-hybrid-report.json"
+        VERIFY_EXIT=0
+        node "$CLI_BIN" audit \
+          --manifest "$INPUT_MANIFEST" \
+          --profile "$INPUT_PROFILE" \
+          --strict="$INPUT_STRICT" \
+          --sarif "$INPUT_SARIF" \
+          --cbom "$INPUT_CBOM" \
+          --json "$REPORT_JSON" || VERIFY_EXIT=$?
+
+        if [ -f "$REPORT_JSON" ]; then
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const lines = [
+              `passed=${Boolean(r.passed)}`,
+              `pass_count=${r.summary?.pass ?? 0}`,
+              `fail_count=${r.summary?.fail ?? 0}`,
+              `warn_count=${r.summary?.warn ?? 0}`,
+              `sarif_path=${process.argv[2]}`,
+              `cbom_path=${process.argv[3]}`,
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines);
+          ' "$REPORT_JSON" "$INPUT_SARIF" "$INPUT_CBOM"
+        else
+          {
+            echo "passed=false"
+            echo "pass_count=0"
+            echo "fail_count=30"
+            echo "warn_count=0"
+            echo "sarif_path="
+            echo "cbom_path="
+          } >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$VERIFY_EXIT" -ne 0 ]; then
+          echo "Automotive hybrid verification failed with exit code $VERIFY_EXIT."
+          exit "$VERIFY_EXIT"
+        fi
+
+    - name: Write SYZYGY Compliance Summary
+      if: always()
+      shell: bash
+      run: |
         # SYZYGY_W87_STEP_SUMMARY
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
-            echo "### SYZYGY Compliance Check — `@syzygy-pqc/auto-hybrid-verify@1.0.0`"
+            echo "### SYZYGY Compliance Check — \`@syzygy-pqc/auto-hybrid-verify@1.1.0\`"
             echo ""
-            echo "| Package | License | Runtime Deps | Status |"
+            echo "| Package | Profile | Passed / Failed / Warn | Status |"
             echo "| :--- | :---: | :---: | :---: |"
-            echo "| `@syzygy-pqc/auto-hybrid-verify` | Apache-2.0 | 0 | PASS |"
+            echo "| \`@syzygy-pqc/auto-hybrid-verify\` | \`${{ inputs.profile }}\` | \`${{ steps.auto_verify.outputs.pass_count }} / ${{ steps.auto_verify.outputs.fail_count }} / ${{ steps.auto_verify.outputs.warn_count }}\` | \`${{ steps.auto_verify.outputs.passed == 'true' && 'PASS' || 'FAIL' }}\` |"
             echo ""
-            echo "> Continuous fleet SLAs, 14-day ML-DSA-87 Pro trials & `x402` APIs: https://syzygy-pqc.eu/?dealroom=commercial&pkg=auto-hybrid-verify&cliff=cbam-edip-battery-feb&sku=syz-ttr-fleet-pro-mo"
+            echo "> Continuous fleet SLAs, 14-day ML-DSA-87 Pro trials & \`x402\` APIs: https://syzygy-pqc.eu/?dealroom=commercial&pkg=auto-hybrid-verify&cliff=cbam-edip-battery-feb&sku=syz-ttr-fleet-pro-mo"
           } >> "$GITHUB_STEP_SUMMARY"
         fi
